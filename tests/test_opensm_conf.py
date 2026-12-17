@@ -210,3 +210,12 @@ def test_hardened_options_with_per_port_keys():
     assert "m_key_per_port" not in opensm_conf.hardened_options(
         {"m_key", "m_key_per_port"}, PER_PORT_KEYS
     )
+
+
+def test_the_port_the_manager_chose():
+    guid = "0x040973ffffc75168"
+    assert f"guid {guid}" in opensm_conf.render({}, guid=guid).splitlines()
+    assert "guid" not in opensm_conf.render({})
+    # The operator's wins.
+    content = opensm_conf.render({"guid": "0x1"}, guid=guid)
+    assert "guid 0x1" in content.splitlines() and guid not in content

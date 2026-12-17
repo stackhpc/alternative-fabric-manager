@@ -160,6 +160,9 @@ class ProcessRunner:
 
     # The manager's driver
 
+    def choose_port(self):
+        return None
+
     def start(self):
         instance, term, deadline = self._start
         hashes = {

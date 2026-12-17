@@ -1830,6 +1830,10 @@ ibswitches -y $KEY
 
 Match `m_key` exactly: `--show-keys` also prints `m_key_base`.
 
+If a tool fails with `send failed; Invalid argument`, it chose a virtual
+function that is active on the host. Name the physical port, as AFM's own
+checks do: `ibswitches -y $KEY -C mlx5_0 -P 1`.
+
 With per-port M_Keys, each port has its own key, which opens only that
 port. Read it the same way:
 

@@ -8,6 +8,8 @@ import pathlib
 import tarfile
 import types
 
+import pytest
+
 from alternative_fabric_manager import port_keys, prober, scan
 from alternative_fabric_manager.drivers import docker as docker_driver
 
@@ -150,8 +152,12 @@ class ScanContainer:
         self.commands = []
         self.dump = dump
         self.log = log
+        self.port = (0, b"-C mlx5_0 -P 1 fe80:0000:0000:0000:0409:73ff:ffc7:5168\n")
+        self.attrs = {}
 
-    def exec_run(self, command):
+    def exec_run(self, command, environment=None):
+        if command[0] == "sh":
+            return self.port
         self.commands.append(command)
         return 0, _sample("ibnetdiscover.txt").encode()
 
@@ -182,9 +188,15 @@ def test_the_scan_is_ibnetdiscover_with_the_m_key_as_ibswitches_has_it():
     container = ScanContainer()
     placed = _driver(container).scan(m_key="0x11")
     assert placed[HOST] == ["port", SWITCH, 8]
-    assert container.commands == [["ibnetdiscover", "-y", "0x11"]]
+    port = ["-C", "mlx5_0", "-P", "1"]
+    assert container.commands == [["ibnetdiscover", *port, "-y", "0x11"]]
     _driver(container).scan()
-    assert container.commands[-1] == ["ibnetdiscover"]
+    assert container.commands[-1] == ["ibnetdiscover", *port]
+    # With no port up, the tool would choose one itself.
+    container.port = (1, b"")
+    with pytest.raises(docker_driver.ReloadError, match="no physical InfiniBand"):
+        _driver(container).scan()
+    assert len(container.commands) == 2
 
 
 def test_the_dump_is_read_from_opensms_container():

@@ -275,6 +275,8 @@ class Manager:
         # Allowed SMs, which act only while the list is in effect, in single
         # node with the managed driver
         self.allowed_sms = allowed_sm.AllowedSMs(self)
+        # The port chosen for the OpenSM of the start under way
+        self._opensm_guid = None
         # The allowed_sm_guids value of the start under way
         self._allowed_list = None
         # Class keys: the seed rule and the turn-off guard
@@ -1159,6 +1161,7 @@ class Manager:
             key_lease_period=self.config.key_lease_period,
             port_keys=port_keys,
             generated=generated,
+            guid=self._opensm_guid,
         )
         # The keys are secrets.
         partitions.write_atomically(self.config.opensm_conf_file, content, 0o600)
@@ -1310,6 +1313,8 @@ class Manager:
         self._sightings = {}
         if self.allowed_sms.active():
             self._allowed_list = self.allowed_sms.prepare()
+        if self.config.driver == "managed":
+            self._opensm_guid = self.driver.choose_port()
         self.class_keys.reset()
         self.sa_rate.reset()
         self._write_opensm_conf()

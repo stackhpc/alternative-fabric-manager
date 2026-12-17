@@ -35,7 +35,7 @@ import dataclasses
 import re
 import time
 
-from alternative_fabric_manager import port_keys
+from alternative_fabric_manager import ib_port, port_keys
 from alternative_fabric_manager.drivers import ReloadError
 
 # What a Get may ask for
@@ -74,7 +74,8 @@ _PLACEHOLDERS = {0, 0xFFFFFFFFFFFFFFFF}
 # - AFM_PROBES: one Get per line, "<id> <attr> <route> <port> <key>", port
 #   "-" for none and the key as 0x%016x;
 # - AFM_PROBE_TIMEOUT: seconds each Get may take;
-# - AFM_PROBE_PARALLEL: how many Gets may run at once.
+# - AFM_PROBE_PARALLEL: how many Gets may run at once;
+# - AFM_PORT_GUID: the port to send from, if one is set (see ib_port).
 # It prints this host's port GUIDs (ibstat -p) between OWN and END OWN, then
 # a block per Get: "BEGIN <id>", whitelisted "Name:value" lines, and "END <id>
 # <status>". A Get that times out or is refused has a non-zero status and no
@@ -89,7 +90,9 @@ _PLACEHOLDERS = {0, 0xFFFFFFFFFFFFFFFF}
 # smpquery, and timeout, which runs it, are given a key, on their command
 # lines, and smpquery only ever Gets. stderr goes nowhere, since it may echo
 # what it was given.
-SCRIPT = r"""exec 2>/dev/null </dev/null
+SCRIPT = (
+    ib_port.FUNCTION
+    + r"""exec 2>/dev/null </dev/null
 set -u
 for tool in smpquery timeout ibstat xargs awk grep; do
     command -v "$tool" >/dev/null || exit 3
@@ -128,7 +131,10 @@ status != 0 { next }
     fields = fields name ":" value "\n"
 }
 END { printf "BEGIN %s\n%sEND %s %s\n", id, fields, id, status }'
-export AFM_LOOKUP AFM_BLOCK
+AFM_PORT_ARGS=$(afm_port) || AFM_PORT_ARGS="""
+    + f"'{ib_port.NO_PORT}'"
+    + r"""
+export AFM_LOOKUP AFM_BLOCK AFM_PORT_ARGS
 ONE='
 id=$1
 line=$(printf "%s\n" "$AFM_PROBES" | awk -v id="$id" "$AFM_LOOKUP")
@@ -137,13 +143,15 @@ set -- $line
 set +f
 port=$4
 [ "$port" = - ] && port=
-out=$(timeout -k 1 "$AFM_PROBE_TIMEOUT" smpquery -D -y "$5" "$2" "$3" $port)
+out=$(timeout -k 1 "$AFM_PROBE_TIMEOUT" \
+    smpquery -D -y "$5" $AFM_PORT_ARGS "$2" "$3" $port)
 status=$?
 printf "%s\n" "$out" | awk -v id="$id" -v status="$status" "$AFM_BLOCK"
 '
 printf '%s\n' "$AFM_PROBES" | awk 'NF { print $1 }' |
     xargs -r -n 1 -P "$P" sh -c "$ONE" sh
 """
+)
 
 
 class ProbeError(ReloadError):

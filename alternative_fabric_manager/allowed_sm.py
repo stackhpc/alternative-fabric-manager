@@ -40,7 +40,7 @@ import re
 import sqlalchemy as sa
 
 from alternative_fabric_manager import config as config_mod
-from alternative_fabric_manager import db, port_keys
+from alternative_fabric_manager import db, ib_port, port_keys
 from alternative_fabric_manager.drivers import ReloadError
 
 LOG = logging.getLogger(__name__)
@@ -88,11 +88,14 @@ echo END
 # The direct query of a known SM port, by its GUID, which sminfo and
 # smpquery turn into a LID through the SA (-G). It takes everything from its
 # environment: AFM_GUID and AFM_KEY, each 0x and 16 hex digits, and
-# AFM_QUERY_TIMEOUT. It prints "STATE <n>" if the port's SM answered SMInfo,
+# AFM_QUERY_TIMEOUT, and the port to send from (see ib_port). It prints
+# "STATE <n>" if the port's SM answered SMInfo,
 # and "CAPMASK <0x...>" if the port answered PortInfo, and exits 0 even if
 # neither answered: no answer clears nothing. stderr goes nowhere, since it
 # may echo the key.
-QUERY_SCRIPT = r"""exec 2>/dev/null </dev/null
+QUERY_SCRIPT = (
+    ib_port.FUNCTION
+    + r"""exec 2>/dev/null </dev/null
 set -u
 for tool in sminfo smpquery timeout awk grep; do
     command -v "$tool" >/dev/null || exit 3
@@ -102,7 +105,10 @@ printf '%s\n' "${AFM_KEY-}" | grep -Eqx '0x[0-9a-f]{16}' || exit 2
 T=${AFM_QUERY_TIMEOUT-}
 case $T in ''|*[!0-9]*) exit 2 ;; esac
 [ "$T" -gt 0 ] || exit 2
-if out=$(timeout -k 1 "$T" sminfo -G -y "$AFM_KEY" "$AFM_GUID"); then
+PORT_ARGS=$(afm_port) || PORT_ARGS="""
+    + f"'{ib_port.NO_PORT}'"
+    + r"""
+if out=$(timeout -k 1 "$T" sminfo -G -y "$AFM_KEY" $PORT_ARGS "$AFM_GUID"); then
     printf '%s\n' "$out" | awk '
         match($0, / state [0-9]+( |$)/) {
             v = substr($0, RSTART + 7, RLENGTH - 7)
@@ -111,7 +117,8 @@ if out=$(timeout -k 1 "$T" sminfo -G -y "$AFM_KEY" "$AFM_GUID"); then
             exit
         }'
 fi
-if out=$(timeout -k 1 "$T" smpquery -G -y "$AFM_KEY" portinfo "$AFM_GUID"); then
+if out=$(timeout -k 1 "$T" smpquery -G -y "$AFM_KEY" $PORT_ARGS \
+    portinfo "$AFM_GUID"); then
     printf '%s\n' "$out" | awk -F: '
         $1 == "CapMask" {
             v = $2
@@ -122,6 +129,7 @@ if out=$(timeout -k 1 "$T" smpquery -G -y "$AFM_KEY" portinfo "$AFM_GUID"); then
 fi
 exit 0
 """
+)
 
 _PORT_LINE = re.compile(
     r"PORT ([A-Za-z0-9_.-]{1,64}) ([0-9]{1,3}) "

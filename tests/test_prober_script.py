@@ -15,11 +15,13 @@ import pytest
 
 from alternative_fabric_manager import prober
 from alternative_fabric_manager.prober import Get
+from tests import test_ib_port
 
 KEY = 0x5EC12E7000C0FFEE
 OTHER_KEY = 0x0BADBADBADBADBAD
 REFUSED_KEY = 0x00000000DEADBEEF
 OWN = 0x0002C903000E0B72
+OWN_GID = "fe80:0000:0000:0000:0002:c903:000e:0b72"
 
 # What smpquery prints, as libibmad's dump functions format it, with the
 # M_Key that must never leave the container
@@ -36,7 +38,13 @@ while [ "$i" -lt 6 ] && [ "$pid" -gt 1 ]; do
     i=$((i + 1))
 done
 [ "$1" = -D ] && [ "$2" = -y ] || { echo "bad arguments" >&2; exit 9; }
-key=$3 attr=$4 route=$5 port=${6:-}
+key=$3
+shift 3
+[ "$1" = -C ] && [ "$3" = -P ] || { echo "no port" >&2; exit 9; }
+echo "$2 $4" >> "$dir/ports"
+[ "$2" = none ] && exit 255
+shift 4
+attr=$1 route=$2 port=${3:-}
 echo "ibwarn: [$$] smp_query_via: sending with m_key $key" >&2
 case $route in
     0,9) sleep 30 ;;
@@ -121,6 +129,7 @@ def make_fakes(tmp_path):
         real = os.path.realpath(real)
         assert not os.path.basename(real).startswith(("smp", "ib", "sa")), real
         os.symlink(real, tools / name)
+    test_ib_port.device(tmp_path / "sys", "mlx5_2", {1: ("InfiniBand", 4, OWN_GID)})
     return tmp_path
 
 
@@ -131,6 +140,8 @@ def fake_environment(fakes, script_environment):
         "PATH": f"{fakes / 'bin'}:{fakes / 'tools'}",
         "AFM_FAKE_DIR": str(fakes),
         "LC_ALL": "C",
+        # Not this host's ports
+        "AFM_SYSFS": str(fakes / "sys"),
         **script_environment,
     }
 
@@ -170,8 +181,8 @@ def test_whitelisted_fields_only_and_never_the_key(fakes):
     # The fake ran, with each Get's key
     calls = invocations(fakes)
     assert "ibstat" in calls
-    assert f"-D -y 0x{KEY:016x} nodeinfo 0" in calls
-    assert f"-D -y 0x{OTHER_KEY:016x} portinfo 0,1 7" in calls
+    assert f"-D -y 0x{KEY:016x} -C mlx5_2 -P 1 nodeinfo 0" in calls
+    assert f"-D -y 0x{OTHER_KEY:016x} -C mlx5_2 -P 1 portinfo 0,1 7" in calls
     for text in (result.stdout, result.stderr):
         assert "Mkey" not in text
         assert f"{KEY:016x}" not in text.lower()
@@ -330,3 +341,23 @@ def test_a_failing_ibstat_fails_the_script(fakes):
     result = run_script(fakes, gets_for(1))
     assert result.returncode != 0
     assert invocations(fakes) == []
+
+
+def test_every_get_is_sent_from_a_physical_port(fakes):
+    vf = "fe80:0000:0000:0000:1234:5600:0078:21b6"
+    test_ib_port.device(fakes / "sys", "mlx5_1", {1: ("InfiniBand", 4, vf)}, vf=True)
+    gets = gets_for(1)
+    _, answers = prober.parse(run_script(fakes, gets).stdout, gets)
+    assert all(answers.values())
+    assert set((fakes / "ports").read_text().splitlines()) == {"mlx5_2 1"}
+
+
+def test_without_a_port_no_get_is_answered(fakes):
+    # Rather than sent from a port smpquery chose
+    (fakes / "sys" / "mlx5_2" / "ports" / "1" / "state").write_text("1: DOWN\n")
+    gets = gets_for(1)
+    result = run_script(fakes, gets)
+    assert result.returncode == 0
+    own, answers = prober.parse(result.stdout, gets)
+    assert own == [OWN] and set(answers.values()) == {None}
+    assert set((fakes / "ports").read_text().splitlines()) == {"none 1"}

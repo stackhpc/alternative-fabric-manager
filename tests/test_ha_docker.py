@@ -2,11 +2,13 @@
 
 import json
 import os
+import subprocess
 
 import pytest
 
 from alternative_fabric_manager.drivers import ha_docker
 from alternative_fabric_manager.ha import watchdog as wd
+from tests import test_ib_port
 
 STARTED = "Nov 05 17:00:01 [275FE640] 0x02 -> SUBNET UP\n"
 
@@ -380,3 +382,92 @@ def test_a_failed_reach_probe_never_logs_the_m_key(driver, caplog):
     assert kwargs["environment"] == {"AFM_M_KEY": key}
     assert "exit status 1" in caplog.text
     assert "c0ffee" not in caplog.text
+
+
+FAKE_IBSTAT = r"""#!/bin/sh
+echo "ibstat $*" >> "$AFM_FAKE_DIR/invocations"
+printf "CA: '%s'\nPort %s:\nState: Active\nPhysical state: LinkUp\n" "$1" "$2"
+echo "Link layer: InfiniBand"
+"""
+# As the real one behaves on a virtual function, or left to choose
+FAKE_IBSWITCHES = r"""#!/bin/sh
+echo "ibswitches $*" >> "$AFM_FAKE_DIR/invocations"
+[ "$2" = mlx5_3 ] || [ "$2" = mlx5_4 ] || exit 255
+echo 'Switch	: 0xec0d9a0300b12560 ports 41 "SwitchIB" base port 0 lid 2'
+"""
+
+
+@pytest.fixture
+def reach_for_real(driver, tmp_path, monkeypatch):
+    """The reach probe's command, run with fake tools and a fake sysfs: a
+    virtual function that is up, and two physical ports"""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, text in (("ibstat", FAKE_IBSTAT), ("ibswitches", FAKE_IBSWITCHES)):
+        (bin_dir / name).write_text(text)
+        (bin_dir / name).chmod(0o755)
+    root = tmp_path / "sys"
+    vf, pf, pf_2 = test_ib_port.VF, test_ib_port.PF, test_ib_port.PF_2
+    test_ib_port.device(root, "mlx5_1", {1: ("InfiniBand", 4, vf)}, vf=True)
+    test_ib_port.device(root, "mlx5_3", {1: ("InfiniBand", 2, pf)})
+    test_ib_port.device(root, "mlx5_4", {1: ("InfiniBand", 4, pf_2)})
+
+    def run(**kwargs):
+        result = subprocess.run(
+            [*kwargs["entrypoint"], *kwargs["command"]],
+            env={
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "AFM_FAKE_DIR": str(tmp_path),
+                "AFM_SYSFS": str(root),
+                **kwargs["environment"],
+            },
+            capture_output=True,
+            timeout=30,
+        )
+        if result.returncode:
+            raise ha_docker.docker.errors.ContainerError(
+                None, result.returncode, "command", "image", result.stderr
+            )
+        return result.stdout
+
+    monkeypatch.setattr(driver.client, "run", run)
+    driver.m_key = lambda: "0x1"
+    return tmp_path
+
+
+def _invocations(path):
+    return (path / "invocations").read_text().splitlines()
+
+
+def test_reach_is_probed_from_a_physical_port(driver, reach_for_real):
+    assert driver.reach() == 1
+    assert _invocations(reach_for_real) == [
+        "ibstat mlx5_3 1",
+        "ibswitches -C mlx5_3 -P 1 -y 0x1",
+    ]
+
+
+def test_reach_is_probed_from_opensms_port_only(driver, reach_for_real):
+    driver.port_guid = "0x40973ffffc75169"
+    assert driver.reach() == 1
+    assert _invocations(reach_for_real)[-1] == "ibswitches -C mlx5_4 -P 1 -y 0x1"
+    # Another port that is up doesn't make the node eligible.
+    state = reach_for_real / "sys" / "mlx5_4" / "ports" / "1" / "state"
+    state.write_text("1: DOWN\n")
+    driver._reach = (None, float("-inf"))
+    assert driver.reach() is None
+    driver.reach_switches = lambda: {0x10}
+    driver._reach = (None, float("-inf"))
+    assert driver.reach() is None
+    assert len(_invocations(reach_for_real)) == 2
+
+
+def test_a_leaders_reach_is_probed_from_its_opensms_port(
+    driver, reach_for_real, monkeypatch
+):
+    driver.chosen_guid = "0x40973ffffc75169"
+    for running, device in ((True, "mlx5_4"), (False, "mlx5_3")):
+        monkeypatch.setattr(driver, "running", lambda running=running: running)
+        driver._reach = (None, float("-inf"))
+        assert driver.reach() == 1
+        assert _invocations(reach_for_real)[-2] == f"ibstat {device} 1"

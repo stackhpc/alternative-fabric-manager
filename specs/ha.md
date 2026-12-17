@@ -356,7 +356,11 @@ the next.
 ### Taking the lease
 
 **1. Check its own link.** A candidate first checks that its own fabric
-port:
+port, the one its OpenSM would use: `[opensm_conf] guid`'s, or else the
+first physical InfiniBand port that isn't down, by device name, never a
+virtual function's. The manager chooses it afresh before each start and
+renders it as `guid` in `opensm.conf`, and while that OpenSM runs, its
+checks and its node's reach keep to it. The port:
 
 - has its physical link up;
 - has its logical state Init or above. Active is not required, since only
@@ -364,7 +368,7 @@ port:
 - has its neighbouring switch port not disabled.
 
 **2. Count and publish its reach.** It counts the expected switches it can
-reach with directed-route SMPs, and publishes the count in its node row
+reach from that port with directed-route SMPs, and publishes the count in its node row
 every few seconds.
 
 **3. Wait for one that reaches every switch.** Only a candidate that

@@ -16,6 +16,7 @@ anything under `alternative_fabric_manager/ha/`.
 | `alternative_fabric_manager/port_keys.py` | Per-port M_Keys: pure rules on which key each port holds, the records, and OpenSM's cache files |
 | `alternative_fabric_manager/prober.py` | Per-port M_Keys: directed-route `smpquery` Gets along recorded links, in OpenSM's image |
 | `alternative_fabric_manager/port_keeper.py` | Per-port M_Keys in the single-node manager: before each start, at each check, per job, and the operator's commands |
+| `alternative_fabric_manager/ib_port.py` | Which of the host's ports the InfiniBand tools use: OpenSM's, never a virtual function's. Give it to every tool that queries the fabric |
 | `alternative_fabric_manager/drivers/` | Running OpenSM: `managed` (spawns its container), `docker`, `none` |
 | `alternative_fabric_manager/db.py`, `migrations/` | SQLAlchemy models; Alembic for server databases |
 | `alternative_fabric_manager/ha/` | HA: `lease.py` (Galera driver), `watchdog.py`, `coordinator.py`, `operator.py` |
