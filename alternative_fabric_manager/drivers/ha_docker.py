@@ -38,7 +38,7 @@ import time
 
 import docker.errors
 
-from alternative_fabric_manager import opensm_conf
+from alternative_fabric_manager import ib_port, opensm_conf
 from alternative_fabric_manager.drivers import docker as docker_driver
 from alternative_fabric_manager.ha import watchdog as wd
 
@@ -318,12 +318,17 @@ class HAManagedDocker(docker_driver.ManagedDocker):
         command = [
             "sh",
             "-c",
-            f"timeout {REACH_TIMEOUT} ibstat; echo ===; "
+            # The port OpenSM would use, and no other: another one's reach
+            # says nothing about what OpenSM would reach. With none up, it
+            # prints nothing, so the node reaches nothing.
+            ib_port.FUNCTION
+            + "args=$(afm_port) || exit 0; set -- $args; "
+            + f'timeout {REACH_TIMEOUT} ibstat "$2" "$4"; echo ===; '
             + (
                 ""
                 if switches is not None
-                else f"timeout {REACH_TIMEOUT} ibswitches "
-                + ('-y "$AFM_M_KEY"' if key else "")
+                else f'timeout {REACH_TIMEOUT} ibswitches "$@"'
+                + (' -y "$AFM_M_KEY"' if key else "")
             ),
         ]
         try:
@@ -331,7 +336,10 @@ class HAManagedDocker(docker_driver.ManagedDocker):
                 image=self.config.image,
                 entrypoint=command[:2],
                 command=command[2:],
-                environment={"AFM_M_KEY": key} if key else {},
+                environment={
+                    **({"AFM_M_KEY": key} if key else {}),
+                    **ib_port.environment(self.reach_guid()),
+                },
                 network_mode="host",
                 privileged=True,
                 # run()'s remove doesn't remove the image's anonymous

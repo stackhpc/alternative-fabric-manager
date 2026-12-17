@@ -23,7 +23,9 @@ A driver has:
   switches, the switch GUIDs the prober found, it doesn't look for them;
 - stop(): stop OpenSM, if the driver started it.
 
-The managed driver's start() also takes prepare, called with the created
+The managed driver also has choose_port(), called before each start: the
+GUID of the port OpenSM is to bind to, or None to leave it to OpenSM. Its
+start() also takes prepare, called with the created
 container before OpenSM starts in it, and it has read_cache(),
 write_cache() and prober() for per-port M_Keys, and physical_ports(),
 log_findings() and query_sm_port() for allowed SMs
@@ -135,5 +137,9 @@ def make_driver(config):
     if config.driver == "docker":
         from alternative_fabric_manager.drivers import docker
 
-        return docker.DockerReloader(config.container, config.sweep_timeout)
+        return docker.DockerReloader(
+            config.container,
+            config.sweep_timeout,
+            port_guid=config.opensm_conf.get("guid"),
+        )
     return NoOpenSM()

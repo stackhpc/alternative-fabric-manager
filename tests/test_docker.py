@@ -8,6 +8,7 @@ import types
 
 import pytest
 
+from alternative_fabric_manager import drivers, ib_port
 from alternative_fabric_manager.drivers import UNATTRIBUTED, ReloadError, SweepReport
 from alternative_fabric_manager.drivers import docker as docker_driver
 from tests import test_prober_script
@@ -385,11 +386,19 @@ IBSTAT_P = (
 
 class FakeExecContainer:
     status = "running"
+    id = "c1"
+    port = "-C mlx5_0 -P 1 fe80:0000:0000:0000:0409:73ff:ffc7:5168\n"
+    port_code = 0
 
     def __init__(self):
         self.commands = []
+        self.attrs = {"State": {"StartedAt": "t1"}}
 
-    def exec_run(self, command):
+    def exec_run(self, command, environment=None):
+        if command[0] == "sh":
+            assert command == ["sh", "-c", ib_port.SCRIPT]
+            self.port_environment = environment
+            return self.port_code, self.port.encode()
         self.commands.append(command)
         outputs = {"ibswitches": IBSWITCHES, "saquery": SMIR, "ibstat": IBSTAT_P}
         return 0, outputs[command[0]].encode()
@@ -406,8 +415,21 @@ def test_fabric_parses_the_tools_output():
     assert fabric.sms == [(0x040973FFFFC75168, 3), (0x0002C90300001235, 2)]
     # Placeholder GUIDs of unassigned virtual functions aren't ours.
     assert fabric.own_guids == {0x040973FFFFC75168}
-    assert ["ibswitches", "-y", "0x11"] in container.commands
-    assert ["saquery", "--smkey", "0x22", "SMIR"] in container.commands
+    # On a named port: the tools' own choice may be a virtual function's.
+    port = ["-C", "mlx5_0", "-P", "1"]
+    assert ["ibswitches", *port, "-y", "0x11"] in container.commands
+    assert ["saquery", *port, "--smkey", "0x22", "SMIR"] in container.commands
+    assert container.port_environment == {}
+
+
+def test_the_tools_use_the_port_opensm_is_bound_to(managed_config):
+    managed_config.opensm_conf["guid"] = "0x40973ffffc75168"
+    container = FakeExecContainer()
+    client = types.SimpleNamespace(
+        containers=types.SimpleNamespace(get=lambda name: container)
+    )
+    docker_driver.ManagedDocker(managed_config, client=client).fabric()
+    assert container.port_environment == {"AFM_PORT_GUID": "0409:73ff:ffc7:5168"}
 
 
 MAD_PKEY_FAILURES = (
@@ -855,7 +877,7 @@ def test_the_exec_prober_runs_the_real_script(managed_config, tmp_path):
     assert answers["n1"]["PortGuid"] == "0x0002c903000e0b72"
     assert answers["p1"]["ProtectBits"] == "2"
     calls = test_prober_script.invocations(fakes)
-    assert f"-D -y 0x{KEY:016x} portinfo 0,1 3" in calls
+    assert f"-D -y 0x{KEY:016x} -C mlx5_2 -P 1 portinfo 0,1 3" in calls
 
 
 class FakeHelper:
@@ -960,7 +982,10 @@ def test_fabric_takes_the_probers_switches():
 def test_a_failed_tool_shows_no_key():
     container = FakeExecContainer()
     smir = SMIR.replace("0x0000000000000000", "0x5ec12e7000c0ffee")
-    container.exec_run = lambda command: (1, smir.encode())
+    real = container.exec_run
+    container.exec_run = lambda command, environment=None: (
+        real(command, environment) if command[0] == "sh" else (1, smir.encode())
+    )
     client = types.SimpleNamespace(
         containers=types.SimpleNamespace(get=lambda name: container)
     )
@@ -1194,3 +1219,152 @@ def test_a_cache_volume_modes_options_reach_docker_together(managed_config):
         "opensm_cache:/var/cache/opensm:z,ro",
         "opensm_logs:/var/log",
     ]
+
+
+GUID = {"AFM_PORT_GUID": "0409:73ff:ffc7:5168"}
+
+
+def _exec_driver(container):
+    client = types.SimpleNamespace(
+        containers=types.SimpleNamespace(get=lambda name: container)
+    )
+    return docker_driver.DockerReloader("opensm", 30, client=client)
+
+
+def test_the_port_is_kept_while_opensm_runs():
+    # OpenSM chooses once, so a port that comes up later mustn't be used.
+    container = FakeExecContainer()
+    driver = _exec_driver(container)
+    driver.fabric()
+    assert container.port_environment == {}
+    driver.fabric()
+    assert container.port_environment == GUID
+    container.port, container.port_code = "", 1
+    with pytest.raises(ReloadError, match="OpenSM's port is missing or down"):
+        driver.fabric()
+    # A restarted OpenSM chooses again.
+    container.attrs = {"State": {"StartedAt": "t2"}}
+    with pytest.raises(ReloadError, match="no physical InfiniBand port"):
+        driver.fabric()
+    assert container.port_environment == {}
+
+
+def test_a_port_is_only_kept_once_opensm_is_seen_on_it():
+    # Asked through another port of the host: OpenSM's was down, say.
+    container = FakeExecContainer()
+    container.port = "-C mlx5_1 -P 1 fe80:0000:0000:0000:0409:73ff:ffc7:5169\n"
+    driver = _exec_driver(container)
+    driver.fabric()
+    driver.fabric()
+    assert container.port_environment == {}
+
+
+def test_a_port_script_that_cant_run_isnt_a_missing_port():
+    container = FakeExecContainer()
+    container.port, container.port_code = "sh: not found", 127
+    with pytest.raises(ReloadError, match="exit status 127"):
+        _exec_driver(container).fabric()
+
+
+def test_an_external_opensm_can_be_given_its_port(config):
+    config.driver = "docker"
+    config.opensm_conf = {"guid": "0x40973ffffc75168"}
+    driver = drivers.make_driver(config)
+    assert ib_port.environment(driver.port_guid) == GUID
+
+
+def test_the_helper_prober_is_told_opensms_port(managed_config):
+    managed_config.opensm_conf["guid"] = "0x40973ffffc75168"
+    driver, client = _helper_driver(managed_config, FakeHelper())
+    driver.prober(helper=True)(GETS)
+    (kwargs,) = client.created
+    assert kwargs["environment"]["AFM_PORT_GUID"] == GUID["AFM_PORT_GUID"]
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_the_exec_prober_is_told_opensms_port(managed_config, configured):
+    container = FakeManagedContainer()
+    container.id, container.attrs = "c1", {"State": {"StartedAt": "t1"}}
+    if configured:
+        managed_config.opensm_conf["guid"] = "0x40973ffffc75168"
+    driver = docker_driver.ManagedDocker(
+        managed_config, client=FakeManagedClient(existing=container)
+    )
+    if not configured:
+        # As chosen at an earlier check
+        driver._opensm_port = (("c1", "t1"), "0x040973ffffc75168")
+    with pytest.raises(ReloadError):
+        driver.prober()(GETS)
+    ((_, environment, _, _),) = container.execs
+    assert environment["AFM_PORT_GUID"] == GUID["AFM_PORT_GUID"]
+
+
+PROBED_PORT = b"-C mlx5_0 -P 1 fe80:0000:0000:0000:0409:73ff:ffc7:5168\n"
+
+
+def test_opensms_port_is_chosen_before_a_start(managed_config):
+    helper = FakeHelper(output=PROBED_PORT)
+    driver, client = _helper_driver(managed_config, helper)
+    assert driver.choose_port() == "0x040973ffffc75168"
+    assert client.created[0]["command"] == [ib_port.SCRIPT]
+    assert ("wait", docker_driver.CHOOSE_TIMEOUT) in helper.events
+    # The verify before the start, and the checks after it, use that port.
+    helper.output = PROBED
+    driver.prober(helper=True)(GETS)
+    assert client.created[1]["environment"]["AFM_PORT_GUID"] == GUID["AFM_PORT_GUID"]
+    assert driver._port_environment(FakeExecContainer()) == GUID
+    # Chosen afresh for the next
+    helper.code, helper.output = 1, b""
+    assert driver.choose_port() is None
+    assert driver.chosen_guid is None
+
+
+@pytest.mark.parametrize("code, output", [(1, b""), (127, b""), (0, b"x")])
+def test_a_port_that_cant_be_chosen_is_left_to_opensm(managed_config, code, output):
+    driver, _client = _helper_driver(managed_config, FakeHelper(code, output))
+    assert driver.choose_port() is None
+
+
+def test_a_port_probe_that_cant_run_doesnt_refuse_the_start(managed_config):
+    driver, client = _helper_driver(managed_config, FakeHelper(), present=False)
+    driver.pulls_on_start = False
+    assert driver.choose_port() is None
+
+
+def test_a_configured_port_isnt_chosen_again(managed_config):
+    managed_config.opensm_conf["guid"] = "0x1"
+    driver, client = _helper_driver(managed_config, FakeHelper(output=PROBED_PORT))
+    assert driver.choose_port() is None
+    assert client.created == []
+
+
+def test_reach_keeps_to_opensms_port_while_it_runs(managed_config, monkeypatch):
+    driver, _client = _helper_driver(managed_config, FakeHelper())
+    assert driver.reach_guid() is None
+    driver.chosen_guid = "0x5"
+    for running, guid in ((True, "0x5"), (False, None)):
+        monkeypatch.setattr(driver, "running", lambda running=running: running)
+        assert driver.reach_guid() == guid
+    driver.port_guid = "0x6"
+    assert driver.reach_guid() == "0x6"
+
+
+def test_the_sm_query_is_sent_from_opensms_port(managed_config):
+    container = FakeManagedContainer()
+    container.exec_result = (0, b"STATE 0\n")
+    driver = docker_driver.ManagedDocker(
+        managed_config, client=FakeManagedClient(existing=container)
+    )
+    driver.chosen_guid = "0x040973ffffc75168"
+    driver.query_sm_port(0x1, "0x" + "0" * 16)
+    assert container.execs[0][1]["AFM_PORT_GUID"] == GUID["AFM_PORT_GUID"]
+
+
+def test_the_reach_prober_keeps_to_opensms_port(managed_config, monkeypatch):
+    driver, client = _helper_driver(managed_config, FakeHelper())
+    driver.chosen_guid = "0x040973ffffc75168"
+    for running, environment in ((True, GUID), (False, {})):
+        monkeypatch.setattr(driver, "running", lambda running=running: running)
+        driver.prober(helper=True, name=driver.reach_name)(GETS)
+        seen = client.created[-1]["environment"]
+        assert seen.get("AFM_PORT_GUID") == environment.get("AFM_PORT_GUID")

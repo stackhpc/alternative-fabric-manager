@@ -36,6 +36,9 @@ class FakeReloader:
         self.fabric_result = None
         self.fabric_calls = []
 
+    def choose_port(self):
+        return None
+
     def start(self):
         self.starts += 1
         self.is_running = True

@@ -179,6 +179,7 @@ def render(
     key_lease_period=0,
     port_keys=False,
     generated=None,
+    guid=None,
 ):
     """Return opensm.conf
 
@@ -190,6 +191,7 @@ def render(
     their target: while it's false, m_key_per_port renders as if it weren't
     named. generated has the values the manager worked out for this start,
     such as allowed_sm_guids, which an override replaces like any other.
+    guid is the port the manager chose for this start, if it did.
     """
     hardening = effective_groups(hardening, port_keys)
     lines = [
@@ -200,6 +202,9 @@ def render(
         f"partition_config_file {CONTAINER_CONFIG_DIR}/partitions.conf",
         "daemon FALSE",
     ]
+    if guid and "guid" not in overrides:
+        # Left to itself, OpenSM may choose a virtual function's port.
+        lines.append(f"guid {guid}")
     if "log_flags" not in overrides:
         # The levels whose messages the manager watches for
         lines.append("log_flags 0x07")

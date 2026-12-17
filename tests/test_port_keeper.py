@@ -136,6 +136,9 @@ class FakeOpenSM:
         self.volume["guid2mkey"] = (port_keys.render_guid2mkey(entries), now)
         return reached
 
+    def choose_port(self):
+        return None
+
     def start(self, prepare=None):
         self.starts.append(prepare)
         try:

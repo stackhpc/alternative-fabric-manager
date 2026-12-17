@@ -32,7 +32,7 @@ import docker.errors
 import docker.utils
 import requests.exceptions
 
-from alternative_fabric_manager import allowed_sm, opensm_conf
+from alternative_fabric_manager import allowed_sm, ib_port, opensm_conf
 from alternative_fabric_manager import prober as probes
 from alternative_fabric_manager import scan as scans
 from alternative_fabric_manager.config import OPENSM_CACHE_DIR, parse_volumes
@@ -86,6 +86,12 @@ _PORT_GUID = re.compile(r"(?:of port|VPort|guid \()\s*0x([0-9a-fA-F]{1,16})")
 _SWITCH_PORT = re.compile(r"switch 0x([0-9a-fA-F]{1,16}) port (\d+)")
 _PARSE_LINE = re.compile(r"PARSE ERROR: line (\d+)")
 POLL_INTERVAL = 0.5
+# How long choosing OpenSM's port may take. It only reads sysfs, and a start
+# does without it, so it mustn't use up a takeover's time: the coordinator's
+# takeover_bound leaves 25 s beyond start_timeout.
+CHOOSE_TIMEOUT = 10
+# SMInfo's state of a master subnet manager
+MASTER = 3
 # Seconds between attempts to pull OpenSM's image that failed
 PULL_RETRY = 60.0
 
@@ -332,10 +338,17 @@ def _tar(files):
 class DockerReloader:
     """OpenSM in a container that something else starts"""
 
-    def __init__(self, container, timeout, client=None):
+    def __init__(self, container, timeout, client=None, port_guid=None):
         self.container_name = container
         self.timeout = timeout
         self._client = client
+        # [opensm_conf] guid, the port OpenSM binds to, if it is set
+        self.port_guid = port_guid
+        # The one this manager chose for the OpenSM it started, without it
+        self.chosen_guid = None
+        # Without either, the port the running OpenSM is taken to use, and
+        # which OpenSM that is: ((container ID, its start), GUID)
+        self._opensm_port = None
         # How far sweep_starts() has read OpenSM's log, and how many sweep
         # starts it had counted there: ((container ID, timestamp), count)
         self._sweep_mark = None
@@ -388,11 +401,13 @@ class DockerReloader:
                 raise ReloadError(
                     f"OpenSM container {self.container_name} isn't running"
                 )
+            port_args, guid = self._port(container)
             if switches is None:
                 m_key_args = ["-y", m_key] if m_key else []
-                listed = self._exec(container, ["ibswitches", *m_key_args])
+                listed = self._exec(container, ["ibswitches", *port_args, *m_key_args])
+            sa_key_args = ["--smkey", sa_key] if sa_key else []
             sm_records = self._exec(
-                container, ["saquery", *(["--smkey", sa_key] if sa_key else []), "SMIR"]
+                container, ["saquery", *port_args, *sa_key_args, "SMIR"]
             )
             ports = self._exec(container, ["ibstat", "-p"])
         except docker.errors.DockerException as e:
@@ -415,6 +430,9 @@ class DockerReloader:
         own = {int(g, 16) for g in re.findall(r"0x([0-9a-fA-F]+)", ports)}
         # Unassigned virtual functions report placeholder GUIDs.
         own -= {0, 0xFFFFFFFFFFFFFFFF}
+        if (guid, MASTER) in sms:
+            # OpenSM is on the port that was asked, so that stays its port.
+            self._opensm_port = (self._opensm_id(container), f"0x{guid:016x}")
         return Fabric(switch_guids, sms, own)
 
     def _running_container(self):
@@ -468,7 +486,8 @@ class DockerReloader:
         try:
             container = self._running_container()
             m_key_args = ["-y", m_key] if m_key else []
-            text = self._exec(container, ["ibnetdiscover", *m_key_args])
+            port_args, _guid = self._port(container)
+            text = self._exec(container, ["ibnetdiscover", *port_args, *m_key_args])
         except docker.errors.DockerException as e:
             raise ReloadError(f"Docker: {e}") from e
         return scans.parse_ibnetdiscover(text)
@@ -514,6 +533,47 @@ class DockerReloader:
         )
         self._sweep_mark = (log_mark, count)
         return (container.id, count)
+
+    @staticmethod
+    def _opensm_id(container):
+        """Which OpenSM a container runs: restarted, it is another one"""
+        state = container.attrs.get("State") or {}
+        return container.id, state.get("StartedAt")
+
+    def _port_environment(self, container):
+        """The scripts' environment for the port to use (see ib_port):
+        [opensm_conf] guid's, or the one chosen before for this OpenSM"""
+        environment = ib_port.environment(self.port_guid or self.chosen_guid)
+        if not environment and self._opensm_port is not None:
+            opensm, guid = self._opensm_port
+            if opensm == self._opensm_id(container):
+                return ib_port.environment(guid)
+        return environment
+
+    def _port(self, container):
+        """The port OpenSM uses (see ib_port), as the tools' arguments and
+        its GUID; raises ReloadError if it isn't up
+
+        OpenSM chooses its port once, at its start, so a port that comes up
+        later doesn't change this one either.
+        """
+        environment = self._port_environment(container)
+        code, output = container.exec_run(
+            ["sh", "-c", ib_port.SCRIPT], environment=environment
+        )
+        port = ib_port.parse(output.decode(errors="replace"))
+        if code == 1 and port is None:
+            raise ReloadError(
+                "OpenSM's port is missing or down"
+                if environment
+                else "this host has no physical InfiniBand port that's up"
+            )
+        if code != 0:
+            raise ReloadError(f"can't tell this host's ports: exit status {code}")
+        if port is None:
+            raise ReloadError("can't read the GUID of this host's InfiniBand port")
+        args, guid = port
+        return args, int(guid, 16)
 
     @staticmethod
     def _exec(container, command):
@@ -581,7 +641,12 @@ class ManagedDocker(DockerReloader):
     pulls_on_start = True
 
     def __init__(self, config, client=None):
-        super().__init__(config.container, config.sweep_timeout, client)
+        super().__init__(
+            config.container,
+            config.sweep_timeout,
+            client,
+            port_guid=config.opensm_conf.get("guid"),
+        )
         self.config = config
         # How far log_findings() has read: (container ID, the last line's
         # timestamp in nanoseconds)
@@ -834,7 +899,14 @@ class ManagedDocker(DockerReloader):
         """
 
         def run(gets):
-            environment = probes.environment(gets, timeout, parallel)
+            environment = {
+                **probes.environment(gets, timeout, parallel),
+            }
+            if helper and name is not None and name == self.reach_name:
+                environment |= ib_port.environment(self.reach_guid())
+            elif helper:
+                # Before a start: the port chosen for it
+                environment |= ib_port.environment(self.port_guid or self.chosen_guid)
             if helper:
                 # Each Get may take the timeout, a batch of them at a time
                 batches = -(-len(gets) // parallel)
@@ -861,7 +933,7 @@ class ManagedDocker(DockerReloader):
                 )
             return container.exec_run(
                 ["sh", "-c", probes.SCRIPT],
-                environment=environment,
+                environment={**environment, **self._port_environment(container)},
                 stdout=True,
                 stderr=False,
             )
@@ -917,15 +989,9 @@ class ManagedDocker(DockerReloader):
 
     # Allowed SMs (specs/secured-profile.md, Allowed SM GUIDs)
 
-    def physical_ports(self, name=None):
-        """The port GUIDs of this host's physical InfiniBand ports, as a set
-        of ints, read from sysfs in a helper container of OpenSM's image,
-        before OpenSM starts; raises ReloadError if it can't tell
-
-        It runs before start(), which pulls a missing image on a single
-        node, so it pulls one first too: otherwise a start retried after a
-        failed pull would never get that far.
-        """
+    def _probe_ports(self, script, name=None, timeout=allowed_sm.PROBE_TIMEOUT):
+        """Run a script that reads this host's ports in a helper container,
+        pulling a missing image first if a start would: (status, stdout)"""
         if self.pulls_on_start:
             try:
                 self.ensure_image()
@@ -936,9 +1002,55 @@ class ManagedDocker(DockerReloader):
                 raise allowed_sm.ProbeError(
                     f"can't pull OpenSM's image: {type(e).__name__}"
                 ) from e
-        code, output = self._run_helper(
-            allowed_sm.PORTS_SCRIPT, {}, allowed_sm.PROBE_TIMEOUT, name
-        )
+        return self._run_helper(script, {}, timeout, name)
+
+    def reach_guid(self):
+        """The GUID of the port this node's reach is probed from, or None for
+        the one a start would choose now: while its OpenSM runs, that one's"""
+        if self.port_guid or not self.chosen_guid or not self.running():
+            return self.port_guid
+        return self.chosen_guid
+
+    def choose_port(self):
+        """The GUID, as 0x..., of the port the next OpenSM is to bind to, or
+        None to leave it to OpenSM: with [opensm_conf] guid set, or if this
+        host has no physical InfiniBand port that's up, or can't tell
+
+        Chosen before each start, since left to itself OpenSM may bind to a
+        virtual function's port (see ib_port). Only OpenSM's start needs
+        this, so a probe that fails doesn't refuse the start.
+        """
+        self.chosen_guid = None
+        if "guid" in self.config.opensm_conf:
+            return None
+        try:
+            code, output = self._probe_ports(ib_port.SCRIPT, timeout=CHOOSE_TIMEOUT)
+        except ReloadError as e:
+            LOG.warning("Leaving OpenSM to choose its port: %s", e)
+            return None
+        port = ib_port.parse(output.decode(errors="replace")) if code == 0 else None
+        if port is None:
+            LOG.warning(
+                "Leaving OpenSM to choose its port: %s",
+                "this host has no physical InfiniBand port that's up"
+                if code == 1
+                else f"the port probe exited with status {code}",
+            )
+            return None
+        args, self.chosen_guid = port
+        LOG.info("OpenSM is to use port %s of %s", args[3], args[1])
+        return self.chosen_guid
+
+    def physical_ports(self, name=None):
+        """The port GUIDs of this host's physical InfiniBand ports, as a set
+        of ints, read from sysfs in a helper container of OpenSM's image,
+        before OpenSM starts; raises ReloadError if it can't tell
+
+        It runs before start(), which pulls a missing image on a single
+        node, so it pulls one first too: otherwise a start retried after a
+        failed pull would never get that far.
+        """
+        code, output = self._probe_ports(allowed_sm.PORTS_SCRIPT, name)
         if code != 0:
             raise allowed_sm.ProbeError(f"the port probe exited with status {code}")
         try:
@@ -978,7 +1090,7 @@ class ManagedDocker(DockerReloader):
                 )
             code, output = container.exec_run(
                 ["sh", "-c", allowed_sm.QUERY_SCRIPT],
-                environment=environment,
+                environment={**environment, **self._port_environment(container)},
                 stdout=True,
                 stderr=False,
             )

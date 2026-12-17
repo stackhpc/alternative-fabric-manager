@@ -17,7 +17,7 @@ from alternative_fabric_manager import config as config_mod
 from alternative_fabric_manager import manager as manager_mod
 from alternative_fabric_manager.drivers import Fabric, LogFindings, ReloadError
 from alternative_fabric_manager.drivers import docker as docker_driver
-from tests import conftest, test_docker
+from tests import conftest, test_docker, test_ib_port
 
 OWN_A = 0x0002C903000E0B72
 OWN_B = 0x0002C903000E0B73
@@ -347,9 +347,11 @@ def test_the_port_probe_without_infiniband_fails(tmp_path):
 
 FAKE_SMINFO = r"""#!/bin/sh
 echo "sminfo $*" >> "$AFM_FAKE_DIR/invocations"
-[ "$1" = -G ] && [ "$2" = -y ] || exit 9
+[ "$1" = -G ] && [ "$2" = -y ] && [ "$4" = -C ] || exit 9
+[ "$5" = none ] && exit 255
 echo "ibwarn: sending with m_key $3" >&2
-head="sminfo: sm lid 7 sm guid $4, activity count 12 priority 15"
+for guid; do :; done
+head="sminfo: sm lid 7 sm guid $guid, activity count 12 priority 15"
 case ${AFM_FAKE_SM:-master} in
     master) echo "$head state 3 SMINFO_MASTER" ;;
     notactive) echo "$head state 0 SMINFO_NOTACT" ;;
@@ -359,7 +361,9 @@ esac
 
 FAKE_SMPQUERY = r"""#!/bin/sh
 echo "smpquery $*" >> "$AFM_FAKE_DIR/invocations"
-[ "$1" = -G ] && [ "$2" = -y ] && [ "$4" = portinfo ] || exit 9
+[ "$1" = -G ] && [ "$2" = -y ] && [ "$4" = -C ] || exit 9
+[ "$5" = none ] && exit 255
+[ "$8" = portinfo ] || exit 9
 echo "Mkey:............................$3"
 echo "Lid:.............................7"
 case ${AFM_FAKE_SM:-master} in
@@ -370,7 +374,13 @@ esac
 """
 
 
-def _run_query(tmp_path, environment):
+OWN_GID = "fe80:0000:0000:0000:0002:c903:000e:0b72"
+
+
+def _run_query(tmp_path, environment, state=4):
+    root = tmp_path / "sys"
+    if not root.exists():
+        test_ib_port.device(root, "mlx5_2", {1: ("InfiniBand", state, OWN_GID)})
     tools = _tools(tmp_path, ("sh", "timeout", "awk", "grep", "cat"))
     fakes = tmp_path / "bin"
     fakes.mkdir(exist_ok=True)
@@ -383,6 +393,8 @@ def _run_query(tmp_path, environment):
             "PATH": f"{fakes}:{tools}",
             "AFM_FAKE_DIR": str(tmp_path),
             "LC_ALL": "C",
+            # Not this host's ports
+            "AFM_SYSFS": str(tmp_path / "sys"),
             **environment,
         },
         capture_output=True,
@@ -413,9 +425,6 @@ def test_the_query_prints_only_the_state_and_capability_mask(
     query = allowed_sm.parse_query(result.stdout)
     assert query.state == state
     assert query.clear is clear
-    calls = (tmp_path / "invocations").read_text().splitlines()
-    assert f"sminfo -G -y {KEY} 0x{OLD_HOST:016x}" in calls
-    assert f"smpquery -G -y {KEY} portinfo 0x{OLD_HOST:016x}" in calls
 
 
 @pytest.mark.parametrize(
@@ -954,3 +963,43 @@ def test_the_cli_commands(tmp_path, capsys):
         cli.main(["--config-file", str(path), "--drop-sm-port", f"0x{OLD_HOST:x}"])
     with pytest.raises(SystemExit, match="isn't a GUID"):
         cli.main(["--config-file", str(path), "--record-sm-port", "nope"])
+
+
+def test_the_query_is_sent_from_a_physical_port(tmp_path):
+    result = allowed_sm.parse_query(_run_query(tmp_path, QUERY_ENV).stdout)
+    assert (result.state, result.capmask) == (3, 0x2651E84A)
+    guid = f"0x{OLD_HOST:016x}"
+    assert (tmp_path / "invocations").read_text().splitlines() == [
+        f"sminfo -G -y {KEY} -C mlx5_2 -P 1 {guid}",
+        f"smpquery -G -y {KEY} -C mlx5_2 -P 1 portinfo {guid}",
+    ]
+
+
+def test_a_query_without_a_port_shows_nothing(tmp_path):
+    result = _run_query(tmp_path, QUERY_ENV, state=1)
+    assert (result.returncode, result.stdout) == (0, "")
+    # Not sent from a port the tools chose
+    calls = (tmp_path / "invocations").read_text().splitlines()
+    assert len(calls) == 2 and all(" -C none -P 1 " in call for call in calls)
+
+
+def test_the_query_is_sent_from_opensms_port(managed_config):
+    managed_config.opensm_conf["guid"] = "0x2c903000e0b72"
+    container = test_docker.FakeManagedContainer()
+    container.exec_result = (0, b"STATE 0\n")
+    client = test_docker.FakeManagedClient(existing=container)
+    driver = docker_driver.ManagedDocker(managed_config, client=client)
+    driver.query_sm_port(OLD_HOST, KEY)
+    assert container.execs[0][1]["AFM_PORT_GUID"] == "0002:c903:000e:0b72"
+
+
+def test_each_start_binds_opensm_to_the_port_chosen_for_it(
+    sm_manager, sm_config, sm_driver, monkeypatch
+):
+    for guid in ("0x0002c903000e0b72", "0x0002c903000e0b73"):
+        monkeypatch.setattr(sm_driver, "choose_port", lambda guid=guid: guid)
+        sm_manager._start_opensm()
+        assert _conf(sm_config)["guid"] == guid
+    monkeypatch.setattr(sm_driver, "choose_port", lambda: None)
+    sm_manager._start_opensm()
+    assert "guid" not in _conf(sm_config)

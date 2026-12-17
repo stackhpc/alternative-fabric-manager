@@ -95,6 +95,12 @@ socket controls the host.
    `/etc/alternative-fabric-manager/afm.conf`, and set a token. OpenSM's
    own options go in `[opensm_conf]`, for example `sm_priority = 15`.
 
+   Before each start, AFM chooses the port OpenSM uses: the host's first
+   physical InfiniBand port that isn't down, by device name, never a virtual
+   function's. Its fabric checks use the same one. On a host with ports on
+   more than one fabric, set `guid` in `[opensm_conf]` to the GUID of the
+   right one; AFM then uses only that port.
+
 3. **Build and start the container:**
 
    ```sh
@@ -189,7 +195,9 @@ config_dir = /etc/opensm
 With `driver = none`, AFM only writes the files.
 
 Neither of these writes `opensm.conf`, so none of AFM's hardening
-applies: configure OpenSM's protection yourself.
+applies: configure OpenSM's protection yourself. With `docker`, AFM's
+fabric checks still need OpenSM's port: if you gave OpenSM one, with `-g` or
+`guid`, set `guid` in `[opensm_conf]` to the same.
 
 ### Expected switches
 
