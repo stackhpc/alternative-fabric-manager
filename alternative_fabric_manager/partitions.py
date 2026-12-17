@@ -224,6 +224,56 @@ def render(config, networks, generation, template):
     return content
 
 
+# How many members a definition has, so that its line stays within MAX_LINE
+_CHUNK = 20
+
+
+def append_native(content, config, native):
+    """Add the native API's pkeys after the template's partitions, whose last
+    definition needn't have ended"""
+    rendered = render_native(config, native)
+    if rendered:
+        lines = (line.split("#", 1)[0] for line in content.splitlines())
+        if not "".join(lines).rstrip().endswith(";"):
+            # On a line of its own, as the last may end in a comment
+            content += "\n;\n"
+    return content + rendered
+
+
+def render_native(config, native):
+    """The definitions of the native API's pkeys, a list of (NativePkey,
+    [NativeMember]) pairs, which follow the template's
+
+    indx0 applies to a definition's members alone, so those with it have
+    definitions of their own (specs/native-pkeys.md, Index 0).
+    """
+    lines = []
+    for row, members in sorted(native, key=lambda n: n[0].pkey):
+        ipoib = (
+            f", ipoib, rate={config.ipoib_rate}, mtu={config.ipoib_mtu}, "
+            f"sl={config.ipoib_sl}"
+            if row.ip_over_ib
+            else ""
+        )
+        chunks = []
+        for index0 in (True, False):
+            specs = [
+                f"0x{m.guid}={m.membership}"
+                for m in sorted(members, key=lambda m: m.guid)
+                if m.index0 == index0
+            ]
+            chunks += [
+                (", indx0" if index0 else "", specs[i : i + _CHUNK])
+                for i in range(0, len(specs), _CHUNK)
+            ]
+        for number, (flag, specs) in enumerate(chunks or [("", [])]):
+            lines.append(
+                f"pkey-0x{row.pkey:04x}=0x{row.pkey:04x}{flag}"
+                f"{ipoib if number == 0 else ''} : {', '.join(specs)} ;\n"
+            )
+    return "".join(lines)
+
+
 _KEYWORDS = {"ALL", "ALL_CAS", "ALL_VCAS", "ALL_SWITCHES", "ALL_ROUTERS", "SELF"}
 # The keywords that take in tenants' ports
 _TENANT_KEYWORDS = {"ALL", "ALL_CAS", "ALL_VCAS"}
@@ -305,6 +355,7 @@ def validate(
     flat=frozenset(),
     flat_pkey=DEFAULT_PKEY - 1,
     shared_default=False,
+    native=None,
 ):
     """Check a rendered partitions file against the networks' membership
 
@@ -316,7 +367,12 @@ def validate(
     a network's may have ALL, ALL_CAS or ALL_VCAS as full members, except the
     default partition with shared_default. The default partition must be
     defined.
+
+    native maps each native pkey to {GUID: membership}, which it must have
+    exactly. Its GUIDs may be in several native pkeys, but in no other
+    partition (specs/native-pkeys.md, The two APIs apart).
     """
+    native = native or {}
     found = {}
     for pkey, members, _line in _parse(content):
         found.setdefault(pkey, {}).update(members)
@@ -347,6 +403,19 @@ def validate(
                     f"0x{managed[guid]:04x}",
                     guids={guid},
                 )
+    native_guids = {guid for members in native.values() for guid in members}
+    both = native_guids & (set(managed) | set(flat))
+    if both:
+        raise InvalidPartitions(
+            f"Port 0x{min(both):016x} is in a network's partition and a native pkey",
+            guids=both,
+        )
+    for pkey, members in native.items():
+        if pkey == DEFAULT_PKEY or pkey in expected or found.get(pkey) != members:
+            raise InvalidPartitions(
+                f"Native partition 0x{pkey:04x} must have exactly its members",
+                pkeys={pkey},
+            )
     for pkey, members in found.items():
         full = {k for k in _TENANT_KEYWORDS if members.get(k) in ("full", "both")}
         if full and not (pkey == DEFAULT_PKEY and shared_default):
@@ -384,9 +453,9 @@ def validate(
                     guids={guid},
                 )
     for pkey, members in found.items():
-        if pkey in expected:
+        if pkey in expected or pkey in native:
             continue
-        others = set(managed) & set(members)
+        others = (set(managed) | native_guids) & set(members)
         if others:
             raise InvalidPartitions(
                 f"Partition 0x{pkey:04x} isn't a network's, but has a network's "
@@ -407,7 +476,17 @@ def memberships(content):
     return found
 
 
-def attribute(content, networks, ports):
+def native_pkey_id(pkey):
+    """What names a native pkey in jobs, quarantine and attributions"""
+    return f"0x{pkey:04x}"
+
+
+def native_member_id(pkey, guid):
+    """What names a native pkey's member there: guid is 16 hex digits"""
+    return f"0x{pkey:04x}/{guid}"
+
+
+def attribute(content, networks, ports, native=frozenset()):
     """Return which networks and ports a partitions file's contents are for
 
     networks maps the pkeys of networks' partitions to their networks' IDs,
@@ -417,10 +496,24 @@ def attribute(content, networks, ports):
       partitions  {pkey: network ID}, for the partitions in the file
       members     {port ID: [[pkey, membership], ...]}
       lines       {line number: [["network" or "port", ID], ...]}
+
+    native is the native API's pkeys, whose partitions and members have the
+    kinds "pkey" and "member", and the IDs above.
     """
     result = {"partitions": {}, "members": {}, "lines": {}}
     for pkey, members, line in _parse(content):
         objects = result["lines"].setdefault(str(line), [])
+        if pkey in native:
+            result["partitions"][str(pkey)] = native_pkey_id(pkey)
+            objects.append(["pkey", native_pkey_id(pkey)])
+            for member, membership in members.items():
+                if isinstance(member, int):
+                    member_id = native_member_id(pkey, f"{member:016x}")
+                    result["members"].setdefault(member_id, []).append(
+                        [pkey, membership]
+                    )
+                    objects.append(["member", member_id])
+            continue
         network_id = networks.get(pkey)
         if network_id is not None:
             result["partitions"][str(pkey)] = network_id

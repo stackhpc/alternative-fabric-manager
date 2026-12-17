@@ -32,13 +32,13 @@ from typing import Annotated, Any
 import fastapi
 from fastapi import responses
 
-from alternative_fabric_manager import db, partitions
+from alternative_fabric_manager import db, native_pkeys, partitions
 from alternative_fabric_manager import manager as manager_mod
+from alternative_fabric_manager.api_types import JsonBody
 
 LOG = logging.getLogger(__name__)
 
 JOB_PATH = "app/jobs/%d"
-JsonBody = Annotated[dict[str, Any], fastapi.Body()]
 
 
 async def _lenient_body(request: fastapi.Request):
@@ -69,6 +69,9 @@ def create_app(config, manager, coordinator=None):
             raise fastapi.HTTPException(
                 status_code=404, detail=f"Unknown domain {domain}"
             )
+        check_frozen()
+
+    def check_frozen():
         if coordinator is not None and coordinator.frozen:
             # networking-mlnx retries a 503, unlike a 400 (see Freeze).
             raise fastapi.HTTPException(
@@ -98,6 +101,12 @@ def create_app(config, manager, coordinator=None):
         return responses.JSONResponse(
             status_code=404, content={"error": f"{exc} not found"}
         )
+
+    @app.exception_handler(manager_mod.Conflict)
+    def _conflict(_request, exc):
+        # Not a 400, which is final: what it clashes with may go away.
+        LOG.warning("Conflicting request: %s", exc)
+        return responses.JSONResponse(status_code=409, content={"error": str(exc)})
 
     def accepted(job_id):
         return responses.JSONResponse(status_code=202, content=JOB_PATH % job_id)
@@ -138,6 +147,8 @@ def create_app(config, manager, coordinator=None):
     def delete_port(domain: str, port_id: str, data: OptionalJsonBody):
         check_domain(domain)
         return accepted(manager.delete_port(port_id, data))
+
+    native_pkeys.add_routes(router, config, manager, check_frozen)
 
     @router.get("/app/jobs/{job_id}")
     def get_job(job_id: int):

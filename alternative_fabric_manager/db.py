@@ -84,6 +84,53 @@ class Port(Base):
     vnic_type: orm.Mapped[str | None] = orm.mapped_column(sa.String(64), nullable=True)
 
 
+class NativePkey(Base):
+    """A pkey set through UFM's native API (specs/native-pkeys.md)"""
+
+    __tablename__ = "native_pkeys"
+
+    pkey: orm.Mapped[int] = orm.mapped_column(primary_key=True, autoincrement=False)
+    name: orm.Mapped[str] = orm.mapped_column(sa.String(255), default="")
+    ip_over_ib: orm.Mapped[bool] = orm.mapped_column(default=True)
+    # Kept until a sweep shows it gone
+    removing: orm.Mapped[bool] = orm.mapped_column(default=False)
+    # The generation it was last created or added to at
+    generation: orm.Mapped[int] = orm.mapped_column(Counter, default=0)
+    # Its deletion's job
+    job_id: orm.Mapped[int | None] = orm.mapped_column(Counter, nullable=True)
+
+
+class NativeMember(Base):
+    """A GUID's membership of a native pkey"""
+
+    __tablename__ = "native_members"
+
+    pkey: orm.Mapped[int] = orm.mapped_column(
+        sa.ForeignKey("native_pkeys.pkey", ondelete="CASCADE"),
+        primary_key=True,
+        autoincrement=False,
+    )
+    # As Port.guid, but in as many pkeys as it's added to
+    guid: orm.Mapped[str] = orm.mapped_column(
+        sa.String(16), primary_key=True, index=True
+    )
+    # "full" or "limited", as last asked for
+    membership: orm.Mapped[str] = orm.mapped_column(sa.String(16))
+    # The last one known to be applied before the latest change
+    held: orm.Mapped[str | None] = orm.mapped_column(sa.String(16), nullable=True)
+    index0: orm.Mapped[bool] = orm.mapped_column(default=False)
+    removing: orm.Mapped[bool] = orm.mapped_column(default=False)
+    # Its latest change's job
+    job_id: orm.Mapped[int | None] = orm.mapped_column(Counter, nullable=True)
+
+
+def tenant_guids(session):
+    """The GUIDs, as text, of the ports that either API put in a partition"""
+    return set(session.scalars(sa.select(Port.guid))) | set(
+        session.scalars(sa.select(NativeMember.guid))
+    )
+
+
 class JobStatus(str, enum.Enum):
     # The values networking-mlnx reads. Anything other than Pending,
     # Running and Completed fails the request.

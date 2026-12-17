@@ -214,6 +214,8 @@ class Config:
     # members instead, where every port that is a limited member, such as a
     # VLAN network's, can reach them.
     flat_pkey: int = 0x7FFE
+    # Serve UFM's native pkey API too (experimental, specs/native-pkeys.md)
+    native_pkeys: bool = False
     # Allow ALL=full (or ALL_CAS, ALL_VCAS) in the default partition, which
     # lets every port reach every other there, including other tenants'. Only
     # for a fabric where that is already relied on.
@@ -598,7 +600,7 @@ def hashed_settings(config):
     if config.partitions_template:
         with open(config.partitions_template) as f:
             template = f.read()
-    return {
+    settings = {
         "template": template,
         "default_partition": config.default_partition,
         "flat_pkey": config.flat_pkey,
@@ -615,6 +617,10 @@ def hashed_settings(config):
             if _hashed_option(name)
         },
     }
+    if config.native_pkeys:
+        # Only when on, so that an upgrade alone doesn't change the hash
+        settings["native_pkeys"] = True
+    return settings
 
 
 def config_hash(config, key):
@@ -823,7 +829,7 @@ REMOVED_WHY = {
 REMOVED = collections.defaultdict(set, {"ha": {"manual_takeover"}})
 
 OPTIONS = (
-    ("api", ("host", "port", "url_prefix", "domain", "token")),
+    ("api", ("host", "port", "url_prefix", "domain", "token", "native_pkeys")),
     ("database", ("database", "connection")),
     (
         "opensm",

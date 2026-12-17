@@ -25,6 +25,7 @@ OTHER_CLIENT_ID = "20:12:34:56:00:00:78:21:b7"
 OTHER_GUID = 0x12345600007821B7
 THIRD_CLIENT_ID = "20:12:34:56:00:00:78:21:b8"
 THIRD_GUID = 0x12345600007821B8
+NATIVE = 0x02FFEE0000000009
 VF = 0xFA163E000062A357
 VF_CLIENT_ID = "20:fa:16:3e:00:00:62:a3:57"
 
@@ -983,6 +984,12 @@ def test_learning_takes_only_a_settled_unambiguous_vport(manager, fabric):
     # port's, nothing is learnt.
     _settled(manager, manager.put_port(PORT_ID, _port(PORT_ID, conftest.CLIENT_ID)))
     fabric.vports = [(VF, GUID, 3, "ACTIVE")]
+    manager.check_fabric()
+    assert _host_ports(manager) == {}
+    # Nor on one that the native pkey API has (specs/native-pkeys.md)
+    manager.add_native_pkey(0x7FF0, "net")
+    manager.add_native_guids(0x7FF0, "net", {f"{NATIVE:016x}": "full"})
+    fabric.vports = [(VF, NATIVE, 3, "ACTIVE")]
     manager.check_fabric()
     assert _host_ports(manager) == {}
     fabric.vports = [(VF, OWN, 7, "ACTIVE")]

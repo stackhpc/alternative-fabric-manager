@@ -199,6 +199,24 @@ applies: configure OpenSM's protection yourself. With `docker`, AFM's
 fabric checks still need OpenSM's port: if you gave OpenSM one, with `-g` or
 `guid`, set `guid` in `[opensm_conf]` to the same.
 
+### UFM's native pkey API
+
+**Experimental.** networking-mlnx normally uses UFM's CloudX API, in which
+a port is a full member of one network's partition. With `[sdn] api =
+ufm_pkey` it uses UFM's own pkey API instead, in which a GUID can be in
+several partitions, as a full or limited member. To serve that too:
+
+```ini
+[api]
+native_pkeys = true
+```
+
+In HA mode, turn it on only once every instance runs a version that has it,
+and change networking-mlnx only once every instance has it on.
+The two APIs can't share a pkey or a GUID: remove a network's ports and the
+network before its pkey is set through the other API.
+[specs/native-pkeys.md](specs/native-pkeys.md) has the details.
+
 ### Expected switches
 
 AFM checks that OpenSM sees every switch it expects, so that an OpenSM

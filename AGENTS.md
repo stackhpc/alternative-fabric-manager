@@ -10,6 +10,7 @@ anything under `alternative_fabric_manager/ha/`.
 | Path | What |
 | --- | --- |
 | `alternative_fabric_manager/api.py` | The UFM REST subset networking-mlnx uses (FastAPI) |
+| `alternative_fabric_manager/native_pkeys.py` | UFM's native pkey API, experimental and off by default (specs/native-pkeys.md): its routes and checks; the rest is in manager.py |
 | `alternative_fabric_manager/manager.py` | Requests, jobs, rendering, sweeping, fabric checks, job completion |
 | `alternative_fabric_manager/partitions.py` | Rendering, validating and attributing partitions.conf |
 | `alternative_fabric_manager/effects.py` | What each job needs to hold in a swept file |
