@@ -626,3 +626,4 @@ def test_a_server_database_at_0009_gains_the_native_pkeys():
         assert session.get(db.NativeMember, (0x7FF0, "0" * 16)) is None
     with root.begin() as connection:
         connection.exec_driver_sql("DROP DATABASE afm_schema_test")
+    root.dispose()
