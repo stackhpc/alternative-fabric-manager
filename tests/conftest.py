@@ -88,15 +88,26 @@ def _patient_server_engines(monkeypatch):
     """Server engines with a 30 s read timeout rather than the production
     call timeout of a few seconds: a shared CI runner's MariaDB can stall
     a COMMIT for longer than that, and no unit test relies on the timeout
-    firing (test_db.py raises its errors itself)."""
+    firing (test_db.py raises its errors itself).
+
+    Each is disposed of after its test. Otherwise its pooled connections
+    stay open until it is garbage collected, which a reference cycle can
+    put off past the server's max_connections (151 by default)."""
     if not SERVER_URL:
+        yield
         return
     make = db._make_server_engine
+    made = []
 
     def patient(url, call_timeout=db.CALL_TIMEOUT):
-        return make(url, max(call_timeout, 30))
+        engine = make(url, max(call_timeout, 30))
+        made.append(engine)
+        return engine
 
     monkeypatch.setattr(db, "_make_server_engine", patient)
+    yield
+    for engine in made:
+        engine.dispose()
 
 
 @pytest.fixture(autouse=True)

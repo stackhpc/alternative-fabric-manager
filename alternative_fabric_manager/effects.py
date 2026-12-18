@@ -86,6 +86,32 @@ def port_absent(port_id, guid=None, hosts=()):
     }
 
 
+def native_member_present(member_id, pkey, guid, membership, grant=False):
+    """A GUID's membership of a native pkey: a grant if it is new there.
+    Without hosts, which the native API doesn't name, so that it waits for a
+    whole fabric, and holds others' grants unless it is a grant
+    (specs/native-pkeys.md)"""
+    return {
+        "kind": "native_member",
+        "member": member_id,
+        "pkey": pkey,
+        "membership": membership,
+        "guids": [guid],
+        "grant": bool(grant),
+    }
+
+
+def native_member_absent(member_id, guid):
+    """A GUID's removal from a native pkey"""
+    return {"kind": "no_native_member", "member": member_id, "guids": [guid]}
+
+
+def native_pkey_absent(pkey_id, guids):
+    """A native pkey's deletion: guids are those of its members, whose
+    tables OpenSM must have set"""
+    return {"kind": "no_native_pkey", "native_pkey": pkey_id, "guids": sorted(guids)}
+
+
 def dumps(effect):
     return json.dumps(effect, sort_keys=True)
 
@@ -111,4 +137,10 @@ def holds(effect, attribution):
         return members.get(effect["port"]) == [[effect["pkey"], "full"]]
     if kind == "no_port":
         return not members.get(effect["port"])
+    if kind == "native_member":
+        return members.get(effect["member"]) == [[effect["pkey"], effect["membership"]]]
+    if kind == "no_native_member":
+        return not members.get(effect["member"])
+    if kind == "no_native_pkey":
+        return effect["native_pkey"] not in partitions.values()
     return False

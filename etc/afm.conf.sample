@@ -13,6 +13,10 @@ url_prefix = /ufmRestV3
 domain = cloudx
 # Requests must carry "Authorization: Basic <token>". Required.
 token =
+# Experimental: also serve UFM's native pkey API, /resources/pkeys, for
+# networking-mlnx's [sdn] api = ufm_pkey. In HA mode, turn it on only once
+# every instance runs a version that has it. See specs/native-pkeys.md.
+native_pkeys = false
 
 [database]
 # An SQLite file, for a single instance

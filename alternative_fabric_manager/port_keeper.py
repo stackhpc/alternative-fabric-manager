@@ -1030,9 +1030,7 @@ class PortKeeper:
             applied = session.get(db.Applied, 1)
             generation = (applied.generation or 0) if applied is not None else 0
             jobs = self._job_guids(session, ports)
-            neutron = {
-                guid.lower() for guid in session.scalars(sa.select(db.Port.guid))
-            }
+            neutron = {guid.lower() for guid in db.tenant_guids(session)}
         sweep = self.manager._sweeps
         nothing = port_keys.nothing_derived(ports, recorded, running_holds)
         interval = self.config.port_verify_interval
@@ -1535,7 +1533,7 @@ class PortKeeper:
                 "OpenSM failed to send a directed-route SMP during the sweep, "
                 "which names no port, so no job of the sweep completes"
             )
-        neutron = {int(guid, 16) for guid in session.scalars(sa.select(db.Port.guid))}
+        neutron = {int(guid, 16) for guid in db.tenant_guids(session)}
         guids = {guid for guid in report.unreached if guid and guid in neutron}
         others = set(report.unreached) - guids
         if guids:

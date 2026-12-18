@@ -188,6 +188,7 @@ The timing symbols. All but `B` and `B_takeover` are cluster settings:
 | `quarantine` | Objects left out of rendering, and why |
 | `expected_switches` | The switch GUIDs a complete fabric has (see Job completion) |
 | `deferred` | A request whose pkey or GUID another object still holds, or a port on a network that waits or is quarantined, its values, revision and job |
+| `native_pkeys`, `native_members` | The pkeys and memberships set through UFM's native API, if it is on (see specs/native-pkeys.md) |
 | `host_ports` | The physical ports each hypervisor's virtual functions were seen on, learnt from OpenSM's virtualization dump (see While a switch is missing) |
 
 ### Requests that wait
@@ -1961,6 +1962,7 @@ and how OpenSM protects the fabric:
 - `default_partition`;
 - `flat_pkey`;
 - `shared_default_partition`;
+- `native_pkeys`, while it is on (see specs/native-pkeys.md);
 - the IPoIB settings;
 - the hardening groups as resolved (so a release that adds a group to `all`
   changes it);
@@ -2301,7 +2303,8 @@ The new version ignores the option, with a warning, and the stored setting.
 Do this with the manager stopped, which stops OpenSM too, so the fabric has
 no subnet manager meanwhile:
 
-1. Copy the networks, ports and keys into Galera, and continue the
+1. Copy the networks, ports, native pkeys and their members, and keys into
+   Galera, and continue the
    generation above the single-node one, which the partitions file's
    header carries.
 2. Record the single-node host as verified stopped, so that the first

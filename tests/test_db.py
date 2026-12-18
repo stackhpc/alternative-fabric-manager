@@ -595,3 +595,35 @@ def test_a_server_database_at_0008_gains_host_ports():
         assert session.get(db.Applied, 1).adapter_links == "{}"
     with root.begin() as connection:
         connection.exec_driver_sql("DROP DATABASE afm_schema_test")
+
+
+@pytest.mark.skipif(not conftest.SERVER_URL, reason="needs AFM_TEST_DATABASE_URL")
+def test_a_server_database_at_0009_gains_the_native_pkeys():
+    # 0010 adds native_pkeys and native_members, and runs again if it stopped
+    # midway.
+    from alembic import command
+
+    url = sa.engine.make_url(conftest.SERVER_URL).set(database="afm_schema_test")
+    root = sa.create_engine(url.set(database=""))
+    with root.begin() as connection:
+        connection.exec_driver_sql("DROP DATABASE IF EXISTS afm_schema_test")
+        connection.exec_driver_sql("CREATE DATABASE afm_schema_test")
+    rendered = url.render_as_string(hide_password=False)
+    alembic = db._alembic_config(rendered)
+    command.upgrade(alembic, "0009")
+    db.upgrade(rendered)
+    command.stamp(alembic, "0009")
+    db.upgrade(rendered)
+    sessionmaker = db.make_sessionmaker(rendered)
+    with sessionmaker() as session:
+        session.add(db.NativePkey(pkey=0x7FF0, name="net"))
+        session.flush()
+        session.add(db.NativeMember(pkey=0x7FF0, guid="0" * 16, membership="full"))
+        session.commit()
+    with sessionmaker() as session:
+        session.delete(session.get(db.NativePkey, 0x7FF0))
+        session.commit()
+        assert session.get(db.NativeMember, (0x7FF0, "0" * 16)) is None
+    with root.begin() as connection:
+        connection.exec_driver_sql("DROP DATABASE afm_schema_test")
+    root.dispose()

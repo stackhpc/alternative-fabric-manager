@@ -90,6 +90,10 @@ class NotFound(LookupError):
     pass
 
 
+class Conflict(ValueError):
+    """A request for what something else holds, which may succeed later"""
+
+
 class StaleLeader(ReloadError):
     """A later term's leader has written the secured profile's records: this
     instance no longer leads, and mustn't write them"""
@@ -154,13 +158,16 @@ def _retried(method):
         for attempt in range(1, REQUEST_ATTEMPTS + 1):
             try:
                 return method(self, *args, **kwargs)
-            except sa.exc.DBAPIError as e:
-                if not db.is_conflict(e) or attempt == REQUEST_ATTEMPTS:
+            except (sa.exc.DBAPIError, sa.orm.exc.StaleDataError) as e:
+                # Stale: another instance deleted a row since it was read, as
+                # when a sweep settles a native member's removal.
+                stale = isinstance(e, sa.orm.exc.StaleDataError)
+                if not (stale or db.is_conflict(e)) or attempt == REQUEST_ATTEMPTS:
                     raise
                 LOG.info(
                     "%s conflicted with another writer, retrying: %s",
                     method.__name__,
-                    e.orig,
+                    e if stale else e.orig,
                 )
                 time.sleep(random.uniform(0.05, 0.2) * attempt)  # noqa: S311 - jitter
 
@@ -555,6 +562,8 @@ class Manager:
         pkey = values["pkey"]
         if pkey is None:
             return None
+        if session.get(db.NativePkey, pkey) is not None:
+            return f"partition key 0x{pkey:04x} is in UFM's native API's use"
         other = session.scalar(
             sa.select(db.Network).where(
                 db.Network.pkey == pkey, db.Network.id != network_id
@@ -589,6 +598,13 @@ class Manager:
             # failed object on its own, so its ports may come first: wait,
             # since a 400 would be final.
             return f"network {network_id} is quarantined: {quarantined.reason}"
+        native = session.scalar(
+            sa.select(db.NativeMember.pkey)
+            .where(db.NativeMember.guid == values["guid"])
+            .limit(1)
+        )
+        if native is not None:
+            return f"GUID 0x{values['guid']} is in native pkey 0x{native:04x}"
         other = session.scalar(
             sa.select(db.Port).where(
                 db.Port.guid == values["guid"], db.Port.id != port_id
@@ -850,6 +866,358 @@ class Manager:
                 port_id,
                 effects.port_absent(port_id, guid, hosts),
             )
+
+    # UFM's native pkey API (see specs/native-pkeys.md)
+
+    @staticmethod
+    def _supersede_native(session, row):
+        """Fail a row's job, if it's open"""
+        job = session.get(db.Job, row.job_id) if row.job_id is not None else None
+        if job is not None and job.status in OPEN:
+            job.status = db.JobStatus.FAILED
+            job.error = "Superseded by a later request"
+            job.finished_at = _now()
+
+    def _native_job(self, session, generation, operation, object_id, effect, row):
+        """Record a change to a native pkey or member as its row's job, in
+        place of the row's last, whose effect is no longer wanted
+
+        Without a deadline: nobody polls it, and what it says of the row
+        must stay true until a sweep settles it.
+        """
+        self._supersede_native(session, row)
+        job = db.Job(
+            operation=operation,
+            object_id=object_id,
+            generation=generation,
+            effect=effects.dumps(effect),
+        )
+        session.add(job)
+        session.flush()
+        row.job_id = job.id
+
+    @staticmethod
+    def _native_job_failed(session, row):
+        """Whether a row's last change failed, so needs a new job if it's
+        sent again"""
+        job = session.get(db.Job, row.job_id) if row.job_id is not None else None
+        return job is not None and job.status == db.JobStatus.FAILED
+
+    def _given_up(self, job):
+        """Whether an open job without a deadline has outlasted job_timeout"""
+        timeout = datetime.timedelta(seconds=self.config.job_timeout)
+        return job.deadline is None and _now() - _aware(job.created_at) > timeout
+
+    @staticmethod
+    def _native_applied(session, member_ids):
+        """The last swept body's membership of each native member"""
+        applied = session.get(db.Applied, 1)
+        members = {}
+        if applied is not None:
+            members = json.loads(applied.attribution or "{}").get("members", {})
+        return {
+            member_id: members[member_id][0][1]
+            for member_id in member_ids
+            if members.get(member_id)
+        }
+
+    def _native_membership(self, session, row, swept):
+        """A member's membership if it is applied, or None: its last change's
+        job completed, the last swept body has it, and it isn't quarantined,
+        as it would be missing from the next"""
+        job = session.get(db.Job, row.job_id) if row.job_id is not None else None
+        if job is not None and job.status != db.JobStatus.COMPLETED:
+            return None
+        member_id = partitions.native_member_id(row.pkey, row.guid)
+        if swept.get(member_id) != row.membership:
+            return None
+        for key in (
+            ("member", member_id),
+            ("pkey", partitions.native_pkey_id(row.pkey)),
+        ):
+            if session.get(db.Quarantine, key) is not None:
+                return None
+        return row.membership
+
+    def _check_not_cloudx(self, session, pkey):
+        """Raise Conflict if the CloudX API holds a pkey"""
+        if pkey in self.reserved_pkeys:
+            raise partitions.InvalidRequest(f"Partition key 0x{pkey:04x} is reserved")
+        network = session.scalar(sa.select(db.Network).where(db.Network.pkey == pkey))
+        if network is not None:
+            raise Conflict(f"Partition key 0x{pkey:04x} is network {network.id}'s")
+
+    @staticmethod
+    def _unswept_pkeys(session):
+        """The pkeys that the last swept body has, or in which some port may
+        still hold a membership (specs/ha.md, Possibly held memberships)"""
+        applied = session.get(db.Applied, 1)
+        if applied is None:
+            return set()
+        swept = json.loads(applied.attribution or "{}").get("partitions", {})
+        held = partial.Held.loads(applied.held).held
+        return {int(pkey) for pkey in swept} | {p for p, v in held.items() if v}
+
+    def _check_swept_out(self, session, pkey):
+        """Raise Conflict unless a pkey that the native API doesn't have is
+        gone from the fabric: a 404, or a new pkey without members, would
+        say that nothing is in it"""
+        self._check_not_cloudx(session, pkey)
+        if pkey in self._unswept_pkeys(session):
+            raise Conflict(f"OpenSM may still have partition key 0x{pkey:04x}")
+
+    def _no_native_pkey(self, session, pkey):
+        """Return NotFound for a pkey the native API doesn't have, or raise"""
+        self._check_swept_out(session, pkey)
+        return NotFound(f"Pkey 0x{pkey:04x}")
+
+    @_retried
+    def list_pkeys(self):
+        """Every pkey that either API has recorded, or that the fabric may
+        still have: one missing here is known to be gone"""
+        with self._lock, self.sessionmaker() as session:
+            db.check_serving(session)
+            found = set(self.reserved_pkeys)
+            found.update(session.scalars(sa.select(db.NativePkey.pkey)))
+            found.update(
+                session.scalars(
+                    sa.select(db.Network.pkey).where(db.Network.pkey.is_not(None))
+                )
+            )
+            return sorted(found | self._unswept_pkeys(session))
+
+    @_retried
+    def add_native_pkey(self, pkey, name, ip_over_ib=True):
+        """Create an empty native pkey"""
+        with self._lock, self.sessionmaker() as session:
+            db.check_serving(session)
+            generation = self._bump(session)
+            self._check_not_cloudx(session, pkey)
+            row = session.get(db.NativePkey, pkey)
+            if row is None:
+                self._check_swept_out(session, pkey)
+                row = db.NativePkey(pkey=pkey, name=name, ip_over_ib=ip_over_ib)
+                session.add(row)
+            elif row.removing:
+                # Its deletion's job must not remove it now. Its old members
+                # have jobs of their own, so are still removed.
+                self._supersede_native(session, row)
+                row.job_id = None
+                row.removing = False
+                row.name = name
+                row.ip_over_ib = ip_over_ib
+            elif row.name != name:
+                raise Conflict(f"Partition key 0x{pkey:04x} exists, as {row.name}")
+            row.generation = generation
+            self._release(session, "pkey", partitions.native_pkey_id(pkey))
+            session.commit()
+        self._wakeup.set()
+
+    @_retried
+    def add_native_guids(self, pkey, name, memberships, index0=False):
+        """Set GUIDs' memberships, {GUID: membership}, in a native pkey, whose
+        name must be the one given, if any"""
+        with self._lock, self.sessionmaker() as session:
+            db.check_serving(session)
+            generation = self._bump(session)
+            self._check_not_cloudx(session, pkey)
+            parent = session.get(db.NativePkey, pkey)
+            if parent is None or parent.removing:
+                raise Conflict(f"Partition key 0x{pkey:04x} doesn't exist")
+            if name is not None and parent.name != name:
+                # Such as a late request from the network that had it before
+                raise Conflict(f"Partition key 0x{pkey:04x} exists, as {parent.name}")
+            parent.generation = generation
+            pkey_key = ("pkey", partitions.native_pkey_id(pkey))
+            self._release(session, *pkey_key)
+            ids = [partitions.native_member_id(pkey, guid) for guid in memberships]
+            swept = self._native_applied(session, ids)
+            for guid, membership in memberships.items():
+                self._add_native_guid(
+                    session,
+                    generation,
+                    (pkey, guid),
+                    membership,
+                    index0,
+                    swept,
+                )
+            session.commit()
+        self._wakeup.set()
+
+    def _add_native_guid(self, session, generation, key, membership, index0, swept):
+        """Set one GUID's membership"""
+        pkey, guid = key
+        port = session.scalar(sa.select(db.Port).where(db.Port.guid == guid))
+        if port is not None:
+            raise Conflict(f"GUID 0x{guid} is port {port.id}'s")
+        first = session.scalar(
+            sa.select(db.NativeMember.pkey).where(
+                db.NativeMember.guid == guid,
+                db.NativeMember.pkey != pkey,
+                db.NativeMember.index0.is_(True),
+                db.NativeMember.removing.is_(False),
+            )
+        )
+        if index0 and first is not None:
+            raise Conflict(f"GUID 0x{guid} has pkey 0x{first:04x} at index 0 already")
+        member_id = partitions.native_member_id(pkey, guid)
+        row = session.get(db.NativeMember, key)
+        new = row is None
+        if new:
+            row = db.NativeMember(pkey=pkey, guid=guid, membership=membership)
+            session.add(row)
+        else:
+            quarantined = session.get(db.Quarantine, ("member", member_id))
+            if (
+                not row.removing
+                and (row.membership, row.index0) == (membership, index0)
+                and quarantined is None
+                and not self._native_job_failed(session, row)
+            ):
+                # As it is already, or is about to be
+                return
+            self._note_held(session, row, swept)
+        self._release(session, "member", member_id)
+        row.membership, row.index0 = membership, index0
+        row.removing = False
+        self._native_job(
+            session,
+            generation,
+            "put_member",
+            member_id,
+            effects.native_member_present(member_id, pkey, guid, membership, grant=new),
+            row,
+        )
+
+    def _note_held(self, session, row, swept):
+        """Before a member changes, keep the membership it's known to have"""
+        if not row.removing:
+            row.held = self._native_membership(session, row, swept) or row.held
+
+    def _remove_native_member(self, session, generation, row, swept):
+        if row.removing and not self._native_job_failed(session, row):
+            return
+        self._note_held(session, row, swept)
+        row.removing = True
+        member_id = partitions.native_member_id(row.pkey, row.guid)
+        self._release(session, "member", member_id)
+        self._native_job(
+            session,
+            generation,
+            "delete_member",
+            member_id,
+            effects.native_member_absent(member_id, row.guid),
+            row,
+        )
+
+    @_retried
+    def delete_native_guids(self, pkey, guids):
+        """Remove GUIDs from a native pkey"""
+        with self._lock, self.sessionmaker() as session:
+            db.check_serving(session)
+            generation = self._bump(session)
+            rows = [session.get(db.NativeMember, (pkey, guid)) for guid in guids]
+            rows = [row for row in rows if row is not None]
+            if not rows:
+                if session.get(db.NativePkey, pkey) is None:
+                    raise self._no_native_pkey(session, pkey)
+                raise NotFound(f"GUID 0x{guids[0]} in pkey 0x{pkey:04x}")
+            ids = [partitions.native_member_id(pkey, row.guid) for row in rows]
+            swept = self._native_applied(session, ids)
+            for row in rows:
+                self._remove_native_member(session, generation, row, swept)
+            session.commit()
+        self._wakeup.set()
+
+    @_retried
+    def delete_native_pkey(self, pkey):
+        """Remove a native pkey and its members"""
+        with self._lock, self.sessionmaker() as session:
+            db.check_serving(session)
+            generation = self._bump(session)
+            row = session.get(db.NativePkey, pkey)
+            if row is None:
+                raise self._no_native_pkey(session, pkey)
+            members = self._native_members(session, pkey)
+            ids = [partitions.native_member_id(pkey, m.guid) for m in members]
+            swept = self._native_applied(session, ids)
+            for member in members:
+                self._remove_native_member(session, generation, member, swept)
+            if not row.removing or self._native_job_failed(session, row):
+                row.removing = True
+                pkey_id = partitions.native_pkey_id(pkey)
+                self._release(session, "pkey", pkey_id)
+                self._native_job(
+                    session,
+                    generation,
+                    "delete_pkey",
+                    pkey_id,
+                    effects.native_pkey_absent(pkey_id, [m.guid for m in members]),
+                    row,
+                )
+            session.commit()
+        self._wakeup.set()
+
+    @staticmethod
+    def _native_members(session, pkey):
+        return list(
+            session.scalars(
+                sa.select(db.NativeMember)
+                .where(db.NativeMember.pkey == pkey)
+                .order_by(db.NativeMember.guid)
+            )
+        )
+
+    @_retried
+    def get_native_pkey(self, pkey):
+        """Return a native pkey's name, ip_over_ib, and members as (GUID,
+        membership, index0), membership None if none is known to be applied"""
+        with self._lock, self.sessionmaker() as session:
+            # A node that is behind could hide a member.
+            db.check_serving(session)
+            ids = [
+                row.job_id
+                for row in [
+                    session.get(db.NativePkey, pkey),
+                    *self._native_members(session, pkey),
+                ]
+                if row is not None and row.job_id is not None
+            ]
+            jobs = list(
+                session.scalars(
+                    sa.select(db.Job)
+                    .where(db.Job.id.in_(ids), db.Job.status.in_(OPEN))
+                    .order_by(db.Job.id)
+                )
+            )
+            if jobs:
+                self._evaluate(session, jobs)
+                session.commit()
+            row = session.get(db.NativePkey, pkey)
+            if row is None:
+                raise self._no_native_pkey(session, pkey)
+            rows = self._native_members(session, pkey)
+            ids = [partitions.native_member_id(pkey, m.guid) for m in rows]
+            swept = self._native_applied(session, ids)
+            members = []
+            for member in rows:
+                if member.removing:
+                    membership = member.held
+                else:
+                    membership = self._native_membership(session, member, swept)
+                members.append((member.guid, membership, member.index0))
+            return row.name, row.ip_over_ib, members
+
+    @staticmethod
+    def _settle_native(session, job):
+        """Forget what a completed job removed from the native API's pkeys"""
+        if job.operation not in ("delete_pkey", "delete_member"):
+            return
+        model = db.NativePkey if job.operation == "delete_pkey" else db.NativeMember
+        session.flush()
+        session.execute(
+            sa.delete(model).where(model.job_id == job.id, model.removing.is_(True))
+        )
 
     def retry_deferred(self):
         """Apply the deferred requests that no longer have to wait, oldest
@@ -1385,7 +1753,8 @@ class Manager:
             LOG.error("Failed to start OpenSM: %s", e)
 
     def _state(self, session):
-        """Return the generation, and the networks and ports to render"""
+        """Return the generation, and the networks, ports and native pkeys,
+        with their members, to render"""
         state = session.get(db.State, GENERATION)
         generation = state.value if state is not None else 0
         quarantined = {
@@ -1402,27 +1771,45 @@ class Manager:
             for p in session.scalars(sa.select(db.Port))
             if p.network_id in kept and ("port", p.id) not in quarantined
         ]
-        return generation, networks, ports
+        native = {
+            row.pkey: (row, [])
+            for row in session.scalars(sa.select(db.NativePkey))
+            if not row.removing
+            and ("pkey", partitions.native_pkey_id(row.pkey)) not in quarantined
+        }
+        for row in session.scalars(sa.select(db.NativeMember)):
+            member = ("member", partitions.native_member_id(row.pkey, row.guid))
+            if row.pkey in native and not row.removing and member not in quarantined:
+                native[row.pkey][1].append(row)
+        return generation, networks, ports, list(native.values())
 
-    def _render_state(self, generation, networks, ports):
+    def _render_state(self, generation, networks, ports, native):
         """Render and check networks and ports, and attribute the result"""
         members = {}
         for port in ports:
             members.setdefault(port.network_id, []).append(int(port.guid, 16))
         pairs = [(network, members.get(network.id, [])) for network in networks]
         content = partitions.render(self.config, pairs, generation, self.template)
+        content = partitions.append_native(content, self.config, native)
         partitions.validate(
             content,
             {n.pkey: set(guids) for n, guids in pairs if n.pkey is not None},
             {guid for n, guids in pairs if n.pkey is None for guid in guids},
             flat_pkey=self.config.flat_pkey,
             shared_default=self.config.shared_default_partition,
+            native={
+                row.pkey: {int(m.guid, 16): m.membership for m in members}
+                for row, members in native
+            },
         )
         by_pkey = {n.pkey: n.id for n in networks if n.pkey is not None}
         if any(n.pkey is None for n in networks):
             by_pkey[self.config.flat_pkey] = "flat"
         attribution = partitions.attribute(
-            content, by_pkey, {int(p.guid, 16): p.id for p in ports}
+            content,
+            by_pkey,
+            {int(p.guid, 16): p.id for p in ports},
+            native={row.pkey for row, _members in native},
         )
         return content, attribution
 
@@ -1438,10 +1825,10 @@ class Manager:
                 # Never from a node still catching up, which would render an
                 # older state (see Galera specifics)
                 db.check_serving(session)
-                generation, networks, ports = self._state(session)
+                generation, networks, ports, native = self._state(session)
                 try:
                     content, attribution = self._render_state(
-                        generation, networks, ports
+                        generation, networks, ports, native
                     )
                     return content, generation, attribution
                 except partitions.InvalidPartitions as e:
@@ -1452,6 +1839,16 @@ class Manager:
                     culprits += [
                         ("port", p.id) for p in ports if int(p.guid, 16) in e.guids
                     ]
+                    for row, members in native:
+                        if row.pkey in e.pkeys:
+                            culprits.append(
+                                ("pkey", partitions.native_pkey_id(row.pkey))
+                            )
+                        culprits += [
+                            ("member", partitions.native_member_id(m.pkey, m.guid))
+                            for m in members
+                            if int(m.guid, 16) in e.guids
+                        ]
                     # Each round leaves out at least one more object, so
                     # this ends.
                     if not self._quarantine(session, culprits, str(e), generation):
@@ -1475,6 +1872,10 @@ class Manager:
                     db.Job.object_id == object_id, db.Job.generation > generation
                 )
             )
+            if kind == "pkey":
+                # Creating it, or adding to it, makes no job of its own.
+                row = session.get(db.NativePkey, int(object_id, 16))
+                newer = row is None or row.generation > generation or None
             if newer is not None:
                 continue
             count += 1
@@ -1487,6 +1888,18 @@ class Manager:
                     )
                 )
                 operations = ("put_network", "put_port")
+            elif kind == "pkey":
+                ids = [
+                    partitions.native_member_id(int(object_id, 16), guid)
+                    for guid in session.scalars(
+                        sa.select(db.NativeMember.guid).where(
+                            db.NativeMember.pkey == int(object_id, 16)
+                        )
+                    )
+                ]
+                operations = ("put_member",)
+            elif kind == "member":
+                ids, operations = [object_id], ("put_member",)
             else:
                 ids, operations = [object_id], ("put_port",)
             session.execute(
@@ -1947,8 +2360,7 @@ class Manager:
             return "an open grant was placed only after its sweep"
         return None
 
-    @staticmethod
-    def _blocked_by_pkey_errors(session, applied):
+    def _blocked_by_pkey_errors(self, session, applied):
         """Whether an open job waits on the last sweep's pkey errors"""
         errors = set(json.loads(applied.pkey_errors or "[]")) if applied else set()
         if not errors:
@@ -1956,6 +2368,9 @@ class Manager:
         waiting = set(session.scalars(sa.select(db.Deferred.job_id)))
         for job in session.scalars(sa.select(db.Job).where(db.Job.status.in_(OPEN))):
             if job.id in waiting:
+                continue
+            if self._given_up(job):
+                # No deadline ends it, so this does.
                 continue
             if UNATTRIBUTED in errors:
                 return True
@@ -2039,7 +2454,7 @@ class Manager:
                 if (kind, object_id) == ("network", "flat"):
                     # The flat partition is no one network's.
                     continue
-                if kind == "network":
+                if kind in ("network", "pkey"):
                     now = {
                         k
                         for k, v in attribution["partitions"].items()
@@ -2077,6 +2492,10 @@ class Manager:
                     db.Job.generation <= generation,
                     db.Job.status.in_(OPEN),
                     db.Job.id.not_in(sa.select(db.Deferred.job_id)),
+                    # A native API's change has no deadline, and stays open
+                    # until a sweep has it: a failed removal would never
+                    # be settled (specs/native-pkeys.md).
+                    db.Job.deadline.is_not(None),
                 )
                 .values(status=db.JobStatus.FAILED, error=reason, finished_at=_now())
             )
@@ -2543,7 +2962,7 @@ class Manager:
             effects.loads(job.effect).get("port")
             for job in session.scalars(sa.select(db.Job).where(db.Job.status.in_(OPEN)))
         }
-        recorded = set(session.scalars(sa.select(db.Port.guid)))
+        recorded = db.tenant_guids(session)
         entries = scan.parse_virtualization_dump(dump)
         counts = {}
         for entry in entries:
@@ -2990,6 +3409,7 @@ class Manager:
             ):
                 job.status = db.JobStatus.COMPLETED
                 job.finished_at = _now()
+                self._settle_native(session, job)
             else:
                 self._time_out(job)
 
