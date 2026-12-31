@@ -1,9 +1,9 @@
 # The virtualenv is built with uv, and only it is copied into the runtime
 # image, the official Python one without build tools.
 ARG PYTHON_VERSION=3.12
-ARG PYTHON_DIGEST=sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+ARG PYTHON_DIGEST=sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 ARG UV_VERSION
-ARG UV_DIGEST=sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027
+ARG UV_DIGEST=sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION}@${UV_DIGEST} AS uv
 
